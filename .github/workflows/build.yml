@@ -14,7 +14,7 @@ jobs:
         run: |
           S=app/src/main
           J=$S/java/com/khaas/ring
-          mkdir -p $J $S/res/xml $S/res/drawable
+          mkdir -p $J $S/res/drawable
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
@@ -45,7 +45,6 @@ jobs:
             <uses-permission android:name="android.permission.READ_CALL_LOG"/>
             <uses-permission android:name="android.permission.READ_CONTACTS"/>
             <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY"/>
-            <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
             <application android:label="APPNAME" android:icon="@drawable/icon"
                 android:theme="@android:style/Theme.Material.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true">
@@ -57,21 +56,10 @@ jobs:
               <receiver android:name=".CallReceiver" android:exported="true">
                 <intent-filter><action android:name="android.intent.action.PHONE_STATE"/></intent-filter>
               </receiver>
-              <service android:name=".PanelService" android:exported="true" android:label="APPNAME Volume Panel"
-                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
-                <meta-data android:name="android.accessibilityservice" android:resource="@xml/acc"/>
-              </service>
             </application>
           </manifest>
           EOF
           sed -i "s/APPNAME/$APPNAME/g" $S/AndroidManifest.xml
-          cat > $S/res/xml/acc.xml <<'EOF'
-          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-            android:accessibilityFeedbackType="feedbackGeneric"
-            android:accessibilityFlags="flagRequestFilterKeyEvents"
-            android:canRequestFilterKeyEvents="true"/>
-          EOF
           cat > $S/res/drawable/icon.xml <<'EOF'
           <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
             <background>
@@ -88,18 +76,16 @@ jobs:
           package com.khaas.ring
 
           import android.Manifest
-          import android.accessibilityservice.AccessibilityService
           import android.app.*
           import android.content.*
-          import android.graphics.*
-          import android.graphics.drawable.GradientDrawable
           import android.media.AudioManager
-          import android.os.*
+          import android.net.Uri
+          import android.os.Bundle
           import android.provider.ContactsContract.CommonDataKinds.Phone
           import android.provider.Settings
           import android.telephony.TelephonyManager
-          import android.view.*
-          import android.view.accessibility.AccessibilityEvent
+          import android.text.Editable
+          import android.text.TextWatcher
           import android.widget.*
 
           fun Context.prefs(): SharedPreferences = getSharedPreferences("p", 0)
@@ -138,152 +124,46 @@ jobs:
             }
           }
 
-          class Bar(c: Context, val stream: Int, val name: String, val touched: () -> Unit) : View(c) {
-            val am = c.getSystemService(AudioManager::class.java)
-            val pt = Paint(Paint.ANTI_ALIAS_FLAG)
-            var shown = 0f
-            fun step(d: Int) {
-              try { am.setStreamVolume(stream, (am.getStreamVolume(stream) + d).coerceIn(am.getStreamMinVolume(stream), am.getStreamMaxVolume(stream)), 0) } catch (e: SecurityException) {}
-              touched()
-            }
-            override fun onTouchEvent(e: MotionEvent): Boolean {
-              parent.requestDisallowInterceptTouchEvent(true)
-              step((e.x / width * am.getStreamMaxVolume(stream) + 0.5f).toInt() - am.getStreamVolume(stream))
-              return true
-            }
-            override fun onDraw(cv: Canvas) {
-              val color = context.prefs().getInt("color", Color.CYAN)
-              val style = context.prefs().getInt("style", 0)
-              shown += (am.getStreamVolume(stream).toFloat() / am.getStreamMaxVolume(stream) - shown) * 0.18f
-              val w = width - 40f
-              val y = height * 0.65f
-              val t = (SystemClock.uptimeMillis() % 900) / 900f
-              pt.clearShadowLayer(); pt.color = Color.WHITE; pt.textSize = height * 0.24f
-              cv.drawText(name, 20f, height * 0.28f, pt)
-              val th = height * if (style == 2) 0.42f else 0.16f
-              if (style == 1) {
-                for (k in 0 until 20) {
-                  val lit = k < shown * 20
-                  pt.color = if (lit) color else Color.DKGRAY
-                  if (lit && k == (t * shown * 20).toInt()) pt.color = Color.WHITE
-                  if (lit) pt.setShadowLayer(18f, 0f, 0f, color) else pt.clearShadowLayer()
-                  cv.drawRect(20 + k * w / 20, y - th * (0.6f + k / 25f), 20 + (k + 0.7f) * w / 20, y + th, pt)
-                }
-              } else {
-                pt.color = Color.DKGRAY
-                cv.drawRoundRect(20f, y - th / 2, 20 + w, y + th / 2, th, th, pt)
-                val end = 20 + w * shown
-                if (shown > 0.01f) {
-                  pt.color = color; pt.setShadowLayer(25f, 0f, 0f, color)
-                  cv.drawRoundRect(20f, y - th / 2, end, y + th / 2, th, th, pt)
-                  val x = 20 + (end - 20) * t
-                  pt.color = Color.WHITE; pt.setShadowLayer(20f, 0f, 0f, Color.WHITE)
-                  cv.drawRoundRect(maxOf(20f, x - 60), y - th / 4, x, y + th / 4, th, th, pt)
-                }
-              }
-              postInvalidateOnAnimation()
-            }
-          }
-
-          fun panel(c: Context, touched: () -> Unit): LinearLayout {
-            val box = LinearLayout(c).apply {
-              orientation = LinearLayout.VERTICAL
-              setPadding(20, 30, 20, 30)
-              background = GradientDrawable().apply { setColor(0xF0101018.toInt()); cornerRadius = 50f }
-            }
-            listOf(AudioManager.STREAM_MUSIC to "MEDIA", AudioManager.STREAM_RING to "RING",
-                   AudioManager.STREAM_ALARM to "ALARM").forEach { (s, n) ->
-              val bar = Bar(c, s, n, touched)
-              fun btn(t: String, d: Int) = Button(c).apply { text = t; textSize = 20f; setOnClickListener { bar.step(d) } }
-              box.addView(LinearLayout(c).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                addView(btn("−", -1), 130, 130)
-                addView(bar, LinearLayout.LayoutParams(0, 150, 1f))
-                addView(btn("+", 1), 130, 130)
-              })
-            }
-            return box
-          }
-
-          class PanelService : AccessibilityService() {
-            private var view: View? = null
-            private val h = Handler(Looper.getMainLooper())
-            private val hide = Runnable { close() }
-            private fun keep() { h.removeCallbacks(hide); h.postDelayed(hide, 3000) }
-            private fun close() { view?.let { getSystemService(WindowManager::class.java).removeView(it) }; view = null }
-            private fun show() {
-              if (view == null) {
-                val v = panel(this) { keep() }
-                val lp = WindowManager.LayoutParams(-1, -2, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT)
-                lp.gravity = Gravity.TOP; lp.y = 80
-                getSystemService(WindowManager::class.java).addView(v, lp)
-                v.translationY = -200f; v.alpha = 0f
-                v.animate().translationY(0f).alpha(1f).setDuration(250).start()
-                view = v
-              }
-              keep()
-            }
-            override fun onKeyEvent(e: KeyEvent): Boolean {
-              val up = e.keyCode == KeyEvent.KEYCODE_VOLUME_UP
-              if (!up && e.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) return false
-              val am = getSystemService(AudioManager::class.java)
-              if (!prefs().getBoolean("panel", true) || am.mode != AudioManager.MODE_NORMAL) return false
-              if (e.action == KeyEvent.ACTION_DOWN) {
-                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, if (up) 1 else -1, 0)
-                show()
-              }
-              return true
-            }
-            override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
-            override fun onInterrupt() {}
-            override fun onDestroy() { h.removeCallbacks(hide); close(); super.onDestroy() }
-          }
-
           class MainActivity : Activity() {
             override fun onCreate(b: Bundle?) {
               super.onCreate(b)
               requestPermissions(arrayOf(Manifest.permission.READ_PHONE_STATE,
                 Manifest.permission.READ_CALL_LOG, Manifest.permission.READ_CONTACTS), 1)
               val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 80, 40, 80) }
-              fun title(t: CharSequence) = root.addView(TextView(this).apply { text = t; textSize = 22f; setPadding(0, 40, 0, 20) })
               fun button(t: String, f: () -> Unit) = root.addView(Button(this).apply {
                 text = t
                 setOnClickListener { v -> v.animate().scaleX(0.94f).scaleY(0.94f).setDuration(80)
                   .withEndAction { v.animate().scaleX(1f).scaleY(1f).start(); f() }.start() }
               })
-              fun toggle(t: String, k: String) = root.addView(Switch(this).apply {
-                text = t; textSize = 18f; setPadding(0, 20, 0, 20)
-                isChecked = prefs().getBoolean(k, true)
-                setOnCheckedChangeListener { _, on -> prefs().edit().putBoolean(k, on).apply() }
+              root.addView(TextView(this).apply { text = applicationInfo.loadLabel(packageManager); textSize = 28f; setPadding(0, 40, 0, 40) })
+              root.addView(Switch(this).apply {
+                text = "App ON / OFF"; textSize = 18f; setPadding(0, 20, 0, 40)
+                isChecked = prefs().getBoolean("on", true)
+                setOnCheckedChangeListener { _, on -> prefs().edit().putBoolean("on", on).apply() }
               })
-              title(applicationInfo.loadLabel(packageManager))
-              toggle("App ON / OFF", "on")
               button("⭐ VIP contacts") { pick("vip", "mute") }
               button("🔕 Silent contacts") { pick("mute", "vip") }
               button("Do Not Disturb permission") { startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }
-              title("Volume Panel")
-              toggle("Custom panel ON / OFF", "panel")
-              button("Accessibility permission") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-              listOf("Neon", "Racing", "Fat Pill").forEachIndexed { i, n ->
-                button("Style: $n") { prefs().edit().putInt("style", i).apply() } }
-              title("Colour (slide karo)")
-              root.addView(SeekBar(this).apply {
-                max = 360
-                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                  override fun onProgressChanged(s: SeekBar, p: Int, user: Boolean) {
-                    if (user) prefs().edit().putInt("color", Color.HSVToColor(floatArrayOf(p.toFloat(), 1f, 1f))).apply()
-                  }
-                  override fun onStartTrackingTouch(s: SeekBar) {}
-                  override fun onStopTrackingTouch(s: SeekBar) {}
-                })
-              })
-              button("White colour") { prefs().edit().putInt("color", Color.WHITE).apply() }
-              title("Preview")
-              root.addView(panel(this) {})
+              button("🚀 Vivo Autostart") { autoStart() }
+              button("🔋 Battery / App settings") { appInfo() }
               setContentView(ScrollView(this).apply { addView(root) })
               root.alpha = 0f; root.translationY = 80f
               root.animate().alpha(1f).translationY(0f).setDuration(500).start()
+            }
+
+            private fun autoStart() {
+              val screens = listOf(
+                "com.vivo.permissionmanager" to "com.vivo.permissionmanager.activity.BgStartUpManagerActivity",
+                "com.iqoo.secure" to "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager")
+              for ((pkg, cls) in screens) {
+                try { startActivity(Intent().setClassName(pkg, cls)); return } catch (e: Exception) {}
+              }
+              Toast.makeText(this, "Yahan Autostart / Permissions dhundo", Toast.LENGTH_LONG).show()
+              appInfo()
+            }
+
+            private fun appInfo() {
+              startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
             }
 
             private fun pick(mine: String, other: String) {
@@ -298,12 +178,31 @@ jobs:
                   list[key(n)] = "${it.getString(0)}\n$n"
                 }
               }
-              val keys = list.keys.toTypedArray()
               val sel = HashSet(prefs().getStringSet(mine, emptySet())!!)
-              AlertDialog.Builder(this).setTitle("Contacts chuno")
-                .setMultiChoiceItems(list.values.toTypedArray<CharSequence>(), BooleanArray(keys.size) { keys[it] in sel }) { _, i, on ->
-                  if (on) sel.add(keys[i]) else sel.remove(keys[i])
-                }
+              var shown = listOf<String>()
+              val lv = ListView(this).apply { choiceMode = ListView.CHOICE_MODE_MULTIPLE }
+              fun fill(q: String) {
+                shown = list.keys.filter { list[it]!!.contains(q, true) || (q.isNotEmpty() && q.all { d -> d.isDigit() } && it.contains(q)) }
+                lv.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_multiple_choice, shown.map { list[it]!! })
+                shown.forEachIndexed { i, k -> lv.setItemChecked(i, k in sel) }
+              }
+              lv.setOnItemClickListener { _, _, i, _ ->
+                if (lv.isItemChecked(i)) sel.add(shown[i]) else sel.remove(shown[i])
+              }
+              val search = EditText(this).apply { hint = "🔍 Naam ya number likho"; setSingleLine() }
+              search.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) { fill(s.toString().trim()) }
+                override fun afterTextChanged(s: Editable?) {}
+              })
+              fill("")
+              val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(30, 10, 30, 0)
+                addView(search)
+                addView(lv, LinearLayout.LayoutParams(-1, resources.displayMetrics.heightPixels / 2))
+              }
+              AlertDialog.Builder(this).setTitle("Contacts chuno").setView(box)
                 .setPositiveButton("Save") { _, _ ->
                   val o = HashSet(prefs().getStringSet(other, emptySet())!!); o.removeAll(sel)
                   prefs().edit().putStringSet(mine, sel).putStringSet(other, o).apply()
