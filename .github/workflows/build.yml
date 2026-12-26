@@ -34,7 +34,7 @@ jobs:
           android {
             namespace 'com.khaas.ring'
             compileSdk 35
-            defaultConfig { applicationId "com.khaas.ring"; minSdk 28; targetSdk 34 }
+            defaultConfig { applicationId "com.khaas.ring"; minSdk 29; targetSdk 34 }
             compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
             kotlinOptions { jvmTarget = '17' }
           }
@@ -45,6 +45,8 @@ jobs:
             <uses-permission android:name="android.permission.READ_CALL_LOG"/>
             <uses-permission android:name="android.permission.READ_CONTACTS"/>
             <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY"/>
+            <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+            <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
             <application android:label="APPNAME" android:icon="@drawable/icon"
                 android:theme="@android:style/Theme.Material.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true">
@@ -56,6 +58,10 @@ jobs:
               <receiver android:name=".CallReceiver" android:exported="true">
                 <intent-filter><action android:name="android.intent.action.PHONE_STATE"/></intent-filter>
               </receiver>
+              <service android:name=".KeepService" android:exported="true" android:label="APPNAME"
+                  android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                <intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter>
+              </service>
             </application>
           </manifest>
           EOF
@@ -81,8 +87,10 @@ jobs:
           import android.media.AudioManager
           import android.net.Uri
           import android.os.Bundle
+          import android.os.PowerManager
           import android.provider.ContactsContract.CommonDataKinds.Phone
           import android.provider.Settings
+          import android.service.notification.NotificationListenerService
           import android.telephony.TelephonyManager
           import android.text.Editable
           import android.text.TextWatcher
@@ -90,6 +98,9 @@ jobs:
 
           fun Context.prefs(): SharedPreferences = getSharedPreferences("p", 0)
           fun key(n: String) = n.filter { it.isDigit() }.takeLast(10)
+
+          // Android isko restart ke baad khud jodta hai
+          class KeepService : NotificationListenerService()
 
           class CallReceiver : BroadcastReceiver() {
             override fun onReceive(c: Context, i: Intent) {
@@ -113,7 +124,7 @@ jobs:
                   am.ringerMode = AudioManager.RINGER_MODE_NORMAL
                   am.setStreamVolume(AudioManager.STREAM_RING, am.getStreamMaxVolume(AudioManager.STREAM_RING), 0)
                 } else am.ringerMode = AudioManager.RINGER_MODE_SILENT
-              } else if (state == TelephonyManager.EXTRA_STATE_IDLE && p.contains("mode")) {
+              } else if (p.contains("mode")) {
                 val vol = p.getInt("vol", 0)
                 am.ringerMode = AudioManager.RINGER_MODE_NORMAL
                 if (vol > 0) am.setStreamVolume(AudioManager.STREAM_RING, vol, 0)
@@ -125,6 +136,7 @@ jobs:
           }
 
           class MainActivity : Activity() {
+            private lateinit var status: TextView
             private lateinit var vipText: TextView
             private lateinit var muteText: TextView
 
@@ -139,19 +151,24 @@ jobs:
                   .withEndAction { v.animate().scaleX(1f).scaleY(1f).start(); f() }.start() }
               })
               fun label() = TextView(this).apply { textSize = 16f; setPadding(20, 10, 20, 40); root.addView(this) }
-              root.addView(TextView(this).apply { text = applicationInfo.loadLabel(packageManager); textSize = 28f; setPadding(0, 40, 0, 40) })
+              root.addView(TextView(this).apply { text = applicationInfo.loadLabel(packageManager); textSize = 28f; setPadding(0, 40, 0, 20) })
+              status = label()
               root.addView(Switch(this).apply {
                 text = "App ON / OFF"; textSize = 18f; setPadding(0, 20, 0, 40)
                 isChecked = prefs().getBoolean("on", true)
                 setOnCheckedChangeListener { _, on -> prefs().edit().putBoolean("on", on).apply() }
               })
+              button("1. Do Not Disturb access") { startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }
+              button("2. Notification access (restart ke liye)") { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+              button("3. Battery Unrestricted") {
+                try { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))) }
+                catch (e: Exception) { appInfo() }
+              }
+              button("4. Vivo Autostart") { autoStart() }
               button("⭐ VIP contacts chuno") { pick("vip", "mute") }
               vipText = label()
               button("🔕 Silent contacts chuno") { pick("mute", "vip") }
               muteText = label()
-              button("Do Not Disturb permission") { startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }
-              button("🚀 Vivo Autostart") { autoStart() }
-              button("🔋 Battery / App settings") { appInfo() }
               setContentView(ScrollView(this).apply { addView(root) })
               root.alpha = 0f; root.translationY = 80f
               root.animate().alpha(1f).translationY(0f).setDuration(500).start()
@@ -159,6 +176,10 @@ jobs:
 
             override fun onResume() {
               super.onResume()
+              refresh()
+            }
+
+            override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) {
               refresh()
             }
 
@@ -176,6 +197,14 @@ jobs:
             }
 
             private fun refresh() {
+              fun mark(ok: Boolean) = if (ok) "✅" else "❌"
+              val perms = listOf(Manifest.permission.READ_PHONE_STATE, Manifest.permission.READ_CALL_LOG,
+                Manifest.permission.READ_CONTACTS).all { checkSelfPermission(it) == 0 }
+              val dnd = getSystemService(NotificationManager::class.java).isNotificationPolicyAccessGranted
+              val notif = Settings.Secure.getString(contentResolver, "enabled_notification_listeners")?.contains(packageName) == true
+              val battery = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
+              status.text = "${mark(perms)} Permissions\n${mark(dnd)} Do Not Disturb\n" +
+                "${mark(notif)} Notification access\n${mark(battery)} Battery"
               val all = contacts()
               fun show(k: String, title: String): String {
                 val s = prefs().getStringSet(k, emptySet())!!
@@ -189,11 +218,11 @@ jobs:
             private fun autoStart() {
               val screens = listOf(
                 "com.vivo.permissionmanager" to "com.vivo.permissionmanager.activity.BgStartUpManagerActivity",
+                "com.iqoo.secure" to "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity",
                 "com.iqoo.secure" to "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager")
               for ((pkg, cls) in screens) {
                 try { startActivity(Intent().setClassName(pkg, cls)); return } catch (e: Exception) {}
               }
-              Toast.makeText(this, "Yahan Autostart / Permissions dhundo", Toast.LENGTH_LONG).show()
               appInfo()
             }
 
