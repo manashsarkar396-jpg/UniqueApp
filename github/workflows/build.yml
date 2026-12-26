@@ -317,4 +317,4 @@ jobs:
           EOF
       - run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
-        with: { name: KhaasRing, path: app/build/outputs/apk/debug/app-debug.apk }
+        with: { name: UniqueApp, path: app/build/outputs/apk/debug/app-debug.apk }
