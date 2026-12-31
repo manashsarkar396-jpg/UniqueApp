@@ -48,7 +48,7 @@ jobs:
             <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
             <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
             <application android:label="APPNAME" android:icon="@drawable/icon"
-                android:theme="@android:style/Theme.Material.NoActionBar">
+                android:theme="@android:style/Theme.Material.Light.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
@@ -78,14 +78,185 @@ jobs:
             </foreground>
           </adaptive-icon>
           EOF
+          cat > $J/WaterDrop.java <<'EOF'
+          package com.khaas.ring;
+
+          import android.content.Context;
+          import android.graphics.*;
+          import android.view.*;
+
+          public class WaterDrop extends View {
+            private final View behind;
+            private final Paint paint = new Paint(1);
+            private RuntimeShader shader;
+            private Bitmap back;
+            private float tx = -1, ty, hx, hy, vx, vy, x2, y2, ux, uy;
+
+            final String SRC =
+            "uniform shader bg; uniform float2 a; uniform float2 ra; uniform float2 b; uniform float2 rb; uniform float k;"
+            + "float cap(float2 p, float2 c, float2 r) { float2 q = p - c; q.x = max(abs(q.x) - (r.x - r.y), 0.0); return length(q) - r.y; }"
+            + "float sdf(float2 p) { float d1 = cap(p, a, ra); float d2 = cap(p, b, rb);"
+            + " float h = clamp(0.5 + 0.5 * (d2 - d1) / k, 0.0, 1.0); return mix(d2, d1, h) - k * h * (1.0 - h); }"
+            + "half4 main(float2 p) {"
+            + " float d = sdf(p);"
+            + " if (d > 0.0) { float sh = 0.25 * (1.0 - smoothstep(0.0, 16.0, sdf(p - float2(0.0, 9.0))));"
+            + "   return half4(half3(float3(0.02, 0.15, 0.35) * sh), half(sh)); }"
+            + " float2 n = normalize(float2(sdf(p + float2(1.0, 0.0)) - sdf(p - float2(1.0, 0.0)),"
+            + "   sdf(p + float2(0.0, 1.0)) - sdf(p - float2(0.0, 1.0))) + float2(0.0001));"
+            + " float depth = clamp(-d / ra.y, 0.0, 1.0); float edge = 1.0 - depth;"
+            + " float bend = edge * edge * edge * ra.y * 0.6;"
+            + " float2 q = p - (p - a) * 0.18 * depth - n * bend;"
+            + " float3 col = float3(bg.eval(q - n * bend * 0.12).r, bg.eval(q).g, bg.eval(q + n * bend * 0.12).b);"
+            + " col *= float3(0.95, 0.98, 1.02);"
+            + " float3 N = normalize(float3(n * edge, 0.25 + depth));"
+            + " float3 H = normalize(float3(-0.45, -0.65, 1.3));"
+            + " float spec = pow(max(dot(N, H), 0.0), 60.0);"
+            + " float rim = pow(edge, 4.0);"
+            + " float caustic = pow(max(dot(n, float2(0.35, 0.94)), 0.0), 3.0) * edge * edge;"
+            + " float shade = max(dot(n, float2(-0.35, -0.94)), 0.0) * rim;"
+            + " col = col * (1.0 - 0.28 * shade - 0.12 * rim) + float3(spec * 0.95 + rim * 0.22 + caustic * 0.6);"
+            + " float al = clamp(-d, 0.0, 1.0);"
+            + " return half4(half3(clamp(col, 0.0, 1.0) * al), half(al)); }";
+
+            public WaterDrop(Context c, View behind) { super(c); this.behind = behind; }
+
+            public void aim(float x, float y) { tx = x; ty = y; invalidate(); }
+            public void jump(float x, float y) { tx = hx = x2 = x; ty = hy = y2 = y; vx = vy = ux = uy = 0; invalidate(); }
+
+            @Override protected void onDraw(Canvas c) {
+              if (getWidth() == 0 || getHeight() == 0) return;
+              float r = 40 * getResources().getDisplayMetrics().density;
+              if (tx < 0) { tx = hx = x2 = getWidth() / 2f; ty = hy = y2 = getHeight() / 2f; }
+              vx = (vx + (tx - hx) * .20f) * .70f; hx += vx;
+              vy = (vy + (ty - hy) * .20f) * .70f; hy += vy;
+              ux = (ux + (hx - x2) * .09f) * .74f; x2 += ux;
+              uy = (uy + (hy - y2) * .09f) * .74f; y2 += uy;
+              if (back == null || back.getWidth() != getWidth() || back.getHeight() != getHeight())
+                back = Bitmap.createBitmap(getWidth(), getHeight(), Bitmap.Config.ARGB_8888);
+              back.eraseColor(0xFFDCEBFA);
+              behind.draw(new Canvas(back));
+              if (shader == null) shader = new RuntimeShader(SRC);
+              shader.setInputShader("bg", new BitmapShader(back, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
+              shader.setFloatUniform("a", hx, hy);
+              shader.setFloatUniform("ra", r, r);
+              shader.setFloatUniform("b", x2, y2);
+              shader.setFloatUniform("rb", r * .65f, r * .65f);
+              shader.setFloatUniform("k", r * .9f);
+              paint.setShader(shader);
+              c.drawRect(0, 0, getWidth(), getHeight(), paint);
+              postInvalidateOnAnimation();
+            }
+          }
+          EOF
+          cat > $J/Ui.kt <<'EOF'
+          package com.khaas.ring
+
+          import android.content.Context
+          import android.graphics.*
+          import android.os.SystemClock
+          import android.view.*
+          import android.view.animation.OvershootInterpolator
+          import android.widget.Button
+          import kotlin.math.sin
+
+          fun Context.dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+          class LiquidButton(c: Context) : Button(c) {
+            private val fill = Paint(1)
+            private val wave = Paint(1)
+            private val shape = Path()
+            private val water = Path()
+            private var px = 0f
+            private var py = 0f
+            private var tapped = 0L
+
+            init {
+              background = null; stateListAnimator = null; isAllCaps = false
+              setTextColor(Color.WHITE); textSize = 16f; minHeight = c.dp(60)
+              setPadding(c.dp(20), c.dp(12), c.dp(20), c.dp(12))
+            }
+
+            override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+              super.onSizeChanged(w, h, ow, oh)
+              fill.shader = LinearGradient(0f, 0f, w.toFloat(), h.toFloat(),
+                0xFF1565C0.toInt(), 0xFF0891B2.toInt(), Shader.TileMode.CLAMP)
+              shape.reset()
+              shape.addRoundRect(0f, 0f, w.toFloat(), h.toFloat(), h / 2f, h / 2f, Path.Direction.CW)
+            }
+
+            override fun onDraw(c: Canvas) {
+              val w = width.toFloat(); val h = height.toFloat()
+              val t = SystemClock.uptimeMillis()
+              c.save(); c.clipPath(shape); c.drawPaint(fill)
+              wave.color = 0x30FFFFFF
+              for (i in 0..1) {
+                water.reset(); water.moveTo(0f, h)
+                var x = 0f
+                while (x <= w + 12f) {
+                  water.lineTo(x, h * (0.66f + i * 0.1f) +
+                    sin(x / w * 6.28f * (1.3f + i * 0.5f) + (t % 100000L) / (420f + i * 180f)) * h * 0.1f)
+                  x += 12f
+                }
+                water.lineTo(w, h); water.close()
+                c.drawPath(water, wave)
+              }
+              val a = (t - tapped) / 500f
+              if (a < 1f) {
+                wave.color = Color.argb((90 * (1 - a)).toInt(), 255, 255, 255)
+                c.drawCircle(px, py, w * a, wave)
+              }
+              c.restore()
+              super.onDraw(c)
+              postInvalidateDelayed(32)
+            }
+
+            override fun onTouchEvent(e: MotionEvent): Boolean {
+              if (e.action == MotionEvent.ACTION_DOWN) {
+                px = e.x; py = e.y; tapped = SystemClock.uptimeMillis()
+                animate().scaleX(1.03f).scaleY(0.9f).setInterpolator(null).setDuration(90).start()
+              } else if (e.action == MotionEvent.ACTION_UP || e.action == MotionEvent.ACTION_CANCEL) {
+                animate().scaleX(1f).scaleY(1f).setInterpolator(OvershootInterpolator(5f)).setDuration(420).start()
+              }
+              return super.onTouchEvent(e)
+            }
+          }
+
+          // Android 12 aur neeche: simple glass bubble
+          class GlassDrop(c: Context) : View(c) {
+            private val p = Paint(1)
+            private var tx = 0f
+            private var ty = 0f
+            private var x1 = 0f
+            private var y1 = 0f
+            private var vx = 0f
+            private var vy = 0f
+            fun aim(x: Float, y: Float) { tx = x; ty = y; invalidate() }
+            fun jump(x: Float, y: Float) { x1 = x; y1 = y; aim(x, y) }
+            override fun onDraw(c: Canvas) {
+              vx = (vx + (tx - x1) * .20f) * .70f; x1 += vx
+              vy = (vy + (ty - y1) * .20f) * .70f; y1 += vy
+              val r = context.dp(38).toFloat()
+              p.style = Paint.Style.FILL; p.color = 0x302196F3
+              c.drawCircle(x1, y1, r, p)
+              p.color = 0x80FFFFFF.toInt()
+              c.drawOval(x1 - r * .55f, y1 - r * .75f, x1, y1 - r * .45f, p)
+              p.style = Paint.Style.STROKE; p.strokeWidth = context.dp(2).toFloat()
+              p.color = 0xB0FFFFFF.toInt()
+              c.drawCircle(x1, y1, r, p)
+              postInvalidateOnAnimation()
+            }
+          }
+          EOF
           cat > $J/App.kt <<'EOF'
           package com.khaas.ring
 
           import android.Manifest
           import android.app.*
           import android.content.*
+          import android.graphics.Color
           import android.media.AudioManager
           import android.net.Uri
+          import android.os.Build
           import android.os.Bundle
           import android.os.PowerManager
           import android.provider.ContactsContract.CommonDataKinds.Phone
@@ -94,6 +265,7 @@ jobs:
           import android.telephony.TelephonyManager
           import android.text.Editable
           import android.text.TextWatcher
+          import android.view.*
           import android.widget.*
 
           fun Context.prefs(): SharedPreferences = getSharedPreferences("p", 0)
@@ -139,39 +311,117 @@ jobs:
             private lateinit var status: TextView
             private lateinit var vipText: TextView
             private lateinit var muteText: TextView
+            private val ink = 0xFF0B2A4A.toInt()
+            private var current = 0
 
             override fun onCreate(b: Bundle?) {
               super.onCreate(b)
               requestPermissions(arrayOf(Manifest.permission.READ_PHONE_STATE,
                 Manifest.permission.READ_CALL_LOG, Manifest.permission.READ_CONTACTS), 1)
-              val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 80, 40, 80) }
-              fun button(t: String, f: () -> Unit) = root.addView(Button(this).apply {
-                text = t
-                setOnClickListener { v -> v.animate().scaleX(0.94f).scaleY(0.94f).setDuration(80)
-                  .withEndAction { v.animate().scaleX(1f).scaleY(1f).start(); f() }.start() }
-              })
-              fun label() = TextView(this).apply { textSize = 16f; setPadding(20, 10, 20, 40); root.addView(this) }
-              root.addView(TextView(this).apply { text = applicationInfo.loadLabel(packageManager); textSize = 28f; setPadding(0, 40, 0, 20) })
-              status = label()
-              root.addView(Switch(this).apply {
-                text = "App ON / OFF"; textSize = 18f; setPadding(0, 20, 0, 40)
+              window.statusBarColor = 0xFFF3F9FF.toInt()
+              window.navigationBarColor = 0xFFDCEBFA.toInt()
+              window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+
+              val body = FrameLayout(this)
+              val pages = List(4) { LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(24), dp(20), dp(24))
+              } }
+              val scrolls = pages.mapIndexed { i, page ->
+                ScrollView(this).apply {
+                  addView(page); visibility = if (i == 0) View.VISIBLE else View.GONE
+                  body.addView(this)
+                }
+              }
+              fun text(page: LinearLayout, t: String, size: Float) = TextView(this).apply {
+                text = t; textSize = size; setTextColor(ink); setPadding(0, dp(8), 0, dp(16))
+                page.addView(this)
+              }
+              fun button(page: LinearLayout, t: String, f: () -> Unit) {
+                val v = LiquidButton(this).apply { text = t; setOnClickListener { postDelayed({ f() }, 150) } }
+                page.addView(v, LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(7), 0, dp(7)) })
+              }
+
+              text(pages[0], applicationInfo.loadLabel(packageManager).toString(), 32f)
+              status = text(pages[0], "", 18f)
+              pages[0].addView(Switch(this).apply {
+                text = "App ON / OFF"; textSize = 18f; setTextColor(ink); setPadding(0, dp(16), 0, dp(16))
                 isChecked = prefs().getBoolean("on", true)
                 setOnCheckedChangeListener { _, on -> prefs().edit().putBoolean("on", on).apply() }
               })
-              button("1. Do Not Disturb access") { startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }
-              button("2. Notification access (restart ke liye)") { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
-              button("3. Battery Unrestricted") {
+
+              text(pages[1], "Setup", 28f)
+              button(pages[1], "1. Do Not Disturb access") { startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }
+              button(pages[1], "2. Notification access (restart ke liye)") { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+              button(pages[1], "3. Battery Unrestricted") {
                 try { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))) }
                 catch (e: Exception) { appInfo() }
               }
-              button("4. Vivo Autostart") { autoStart() }
-              button("⭐ VIP contacts chuno") { pick("vip", "mute") }
-              vipText = label()
-              button("🔕 Silent contacts chuno") { pick("mute", "vip") }
-              muteText = label()
-              setContentView(ScrollView(this).apply { addView(root) })
-              root.alpha = 0f; root.translationY = 80f
-              root.animate().alpha(1f).translationY(0f).setDuration(500).start()
+              button(pages[1], "4. Vivo Autostart") { autoStart() }
+
+              text(pages[2], "VIP contacts", 28f)
+              button(pages[2], "⭐ VIP contacts chuno") { pick("vip", "mute") }
+              vipText = text(pages[2], "", 16f)
+
+              text(pages[3], "Silent contacts", 28f)
+              button(pages[3], "🔕 Silent contacts chuno") { pick("mute", "vip") }
+              muteText = text(pages[3], "", 16f)
+
+              val icons = LinearLayout(this).apply { setBackgroundColor(0xFFDCEBFA.toInt()) }
+              for (t in listOf("🏠\nHome", "⚙️\nSetup", "⭐\nVIP", "🔕\nSilent")) {
+                icons.addView(TextView(this).apply {
+                  text = t; textSize = 16f; gravity = Gravity.CENTER; setTextColor(ink)
+                }, LinearLayout.LayoutParams(0, -1, 1f))
+              }
+              val drop: View
+              val aim: (Float, Float) -> Unit
+              val jump: (Float, Float) -> Unit
+              if (Build.VERSION.SDK_INT >= 33) {
+                val d = WaterDrop(this, icons); drop = d
+                aim = { x, y -> d.aim(x, y) }; jump = { x, y -> d.jump(x, y) }
+              } else {
+                val d = GlassDrop(this); drop = d
+                aim = { x, y -> d.aim(x, y) }; jump = { x, y -> d.jump(x, y) }
+              }
+              val bar = FrameLayout(this).apply {
+                addView(icons, FrameLayout.LayoutParams(-1, -1))
+                addView(drop, FrameLayout.LayoutParams(-1, -1))
+              }
+
+              fun center(i: Int) = drop.width * (i + 0.5f) / 4f
+              fun open(i: Int) {
+                if (i == current) return
+                val dir = if (i > current) 1 else -1
+                scrolls[current].visibility = View.GONE
+                current = i
+                scrolls[i].apply {
+                  visibility = View.VISIBLE; alpha = 0f; translationX = dp(60) * dir.toFloat()
+                  animate().alpha(1f).translationX(0f).setDuration(350).start()
+                }
+              }
+              drop.setOnTouchListener { v, e ->
+                val x = e.x.coerceIn(0f, v.width - 1f)
+                val mid = v.height / 2f
+                when (e.action) {
+                  MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
+                    aim(x, e.y.coerceIn(mid - dp(12), mid + dp(12)))
+                  MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val i = (x / v.width * 4).toInt().coerceIn(0, 3)
+                    aim(center(i), mid); open(i)
+                  }
+                }
+                true
+              }
+
+              val root = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; setBackgroundColor(0xFFF3F9FF.toInt())
+                addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
+                addView(bar, LinearLayout.LayoutParams(-1, dp(110)))
+              }
+              setContentView(root)
+              bar.post { jump(center(current), drop.height / 2f) }
+              root.alpha = 0f
+              root.animate().alpha(1f).setDuration(500).start()
             }
 
             override fun onResume() {
